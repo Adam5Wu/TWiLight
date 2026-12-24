@@ -1,5 +1,7 @@
 var DEVMODE = window.location.protocol === 'file:';
 var BOOT_SERIAL;
+var DISCOVER_INFO;
+var DEFAULT_HOSTNAME;
 
 //-----------------------
 // Reboot
@@ -142,8 +144,183 @@ function do_storage_user_reset() {
 }
 
 //-----------------------
-// Time Setup
+// Identity Setup
 const URL_CONFIG = "/!sys/config";
+const CONFIG_SECTION_IDENTITY = "identity";
+const UTF8_ENCODER = new TextEncoder();
+
+function validate_hostname(str) {
+  if (typeof str !== 'string') return "Invalid hostname value.";
+  if (str.length === 0) return null;
+  if (str.length > 32) {
+    return "Hostname must be at most 32 characters.";
+  }
+  if (!/^[A-Za-z0-9]/.test(str) || !/[A-Za-z0-9]$/.test(str)) {
+    return "Hostname must start and end with a letter or digit.";
+  }
+  if (!/^[A-Za-z0-9-]+$/.test(str)) {
+    return "Hostname may only contain ASCII letters (A-Z, a-z), digits (0-9), and hyphens (-).";
+  }
+  if (!/[A-Za-z]/.test(str)) {
+    return "Hostname must contain at least one letter (cannot be all digits).";
+  }
+  return null;
+}
+
+function validate_location(str) {
+  if (typeof str !== 'string') return "Invalid location value.";
+  if (/[\x00-\x1F\x7F]/.test(str)) {
+    return "Location cannot contain control characters.";
+  }
+  if (UTF8_ENCODER.encode(str).length > 64) {
+    return "Location must be at most 64 UTF-8 bytes.";
+  }
+  return null;
+}
+
+function update_hostname_validity() {
+  const input = $("#config-identity-hostname");
+  input.toggleClass("invalid", validate_hostname(input.val().trim()) !== null);
+}
+
+function update_location_validity() {
+  const input = $("#config-identity-location");
+  input.toggleClass("invalid", validate_location(input.val().trim()) !== null);
+}
+
+function init_identity_config_dialog() {
+  $("#config-identity-hostname").on('input change', update_hostname_validity);
+  $("#config-identity-location").on('input change', update_location_validity);
+}
+
+function identity_setup_validate() {
+  const hostnameInput = $("#config-identity-hostname");
+  const hostnameErr = validate_hostname(hostnameInput.val().trim());
+  if (hostnameErr) {
+    hostnameInput.addClass("invalid");
+    notify_prompt(`<p>${hostnameErr}`, function () {
+      hostnameInput.trigger('focus');
+    });
+    return false;
+  }
+
+  const locationInput = $("#config-identity-location");
+  const locationErr = validate_location(locationInput.val().trim());
+  if (locationErr) {
+    locationInput.addClass("invalid");
+    notify_prompt(`<p>${locationErr}`, function () {
+      locationInput.trigger('focus');
+    });
+    return false;
+  }
+  return true;
+}
+
+function identity_setup_save() {
+  const DIALOG = $("#config\\:identity");
+  var config = DIALOG.data('config');
+
+  const prev_hostname = config['hostname'] || '';
+  const new_hostname = $("#config-identity-hostname").val().trim();
+  const new_location = $("#config-identity-location").val().trim();
+  const hostname_changed = prev_hostname !== new_hostname;
+
+  config['hostname'] = new_hostname;
+  config['location'] = new_location;
+  console.log("Saving identity configuration:", config);
+
+  if (DEVMODE) {
+    if (DISCOVER_INFO && DISCOVER_INFO.identity) {
+      DISCOVER_INFO.identity.hostname = new_hostname || DEFAULT_HOSTNAME || "ZWBase-bba2f1";
+      DISCOVER_INFO.identity.location = new_location;
+    }
+    if (hostname_changed) {
+      confirm_prompt("<p>Configuration updated.<p>Reboot now to renew DHCP hostname?", do_reboot);
+    } else {
+      notify_prompt("<p>Configuration updated.");
+    }
+    return;
+  }
+
+  $.ajax({
+    method: "PUT",
+    url: URL_CONFIG + '?' + $.param({ "section": CONFIG_SECTION_IDENTITY }),
+    data: JSON.stringify(config),
+    contentType: 'application/json',
+  }).done(function () {
+    $.get(URL_DISCOVER, function (discover) {
+      DISCOVER_INFO = discover;
+      if (!new_hostname && discover && discover.identity) {
+        DEFAULT_HOSTNAME = discover.identity.hostname;
+      }
+    });
+    if (hostname_changed) {
+      confirm_prompt("<p>Configuration updated.<p>Reboot now to renew DHCP hostname?", do_reboot);
+    } else {
+      notify_prompt("<p>Configuration updated.");
+    }
+  }).fail(function (jqXHR, textStatus) {
+    var resp_text = (typeof jqXHR.responseText !== 'undefined') ? jqXHR.responseText : textStatus;
+    notify_prompt(`<p>Configuration update failed: ${resp_text}`);
+  });
+}
+
+function identity_setup_dialog_open(config) {
+  if (!config['hostname'] && DISCOVER_INFO && DISCOVER_INFO.identity && DISCOVER_INFO.identity.hostname) {
+    DEFAULT_HOSTNAME = DISCOVER_INFO.identity.hostname;
+  }
+
+  const hostnameInput = $("#config-identity-hostname");
+  hostnameInput.removeClass("invalid");
+  hostnameInput.attr('placeholder', DEFAULT_HOSTNAME ? `${DEFAULT_HOSTNAME} (auto)` : '(auto)');
+  hostnameInput.val(config['hostname'] || '');
+
+  const locationInput = $("#config-identity-location");
+  locationInput.removeClass("invalid");
+  locationInput.val(config['location'] || '');
+
+  const DIALOG = $("#config\\:identity");
+  DIALOG.data('config', config);
+  dialog_confirm_prompt(DIALOG, undefined, identity_setup_save, {
+    presubmit: identity_setup_validate
+  });
+}
+
+const DEBUG_DISCOVER_INFO = {
+  "boot_serial": "DEADBEEF",
+  "identity": {
+    "mac": "18:FE:34:A3:5C:C5",
+    "hostname": "ZWBase-bba2f1",
+    "location": "Workbench"
+  },
+  "firmware": {
+    "name": "ESP8266Base",
+    "version": "1.1.11",
+    "build_time": "May 01 2025 10:00:00"
+  }
+};
+
+const DEBUG_CONFIG_IDENTITY = {
+  "location": "Workbench"
+};
+
+function identity_setup_click() {
+  const DIALOG = $("#config\\:identity");
+  if (!DIALOG.data('init')) {
+    init_identity_config_dialog();
+    DIALOG.data('init', true);
+  }
+
+  if (DEVMODE) return identity_setup_dialog_open($.extend({}, DEBUG_CONFIG_IDENTITY));
+
+  probe_url_for(URL_CONFIG + '?' + $.param({ "section": CONFIG_SECTION_IDENTITY }),
+    identity_setup_dialog_open, function (text) {
+      notify_prompt(`<p>Configuration unavailable:<br>${text}`);
+    });
+}
+
+//-----------------------
+// Time Setup
 const CONFIG_SECTION_TIME = "time";
 const CONFIG_TIME_DEFAULT_NTP_SERVER = "pool.ntp.org";
 
@@ -186,7 +363,7 @@ function prep_time_change_info(date, adjust, formatter, weekday_map) {
   const pre_date = new Date(date.getTime() - 1);
   const pre_date_parts = formatter.formatToParts(pre_date);
   var month_idx = Math.floor(pre_date_parts.find(part => part.type == 'month').value) - 1;
-  var week_idx = Math.floor(Number(pre_date_parts.find(part => part.type == 'day').value) / 7);
+  var week_idx = Math.floor((Number(pre_date_parts.find(part => part.type == 'day').value) - 1) / 7);
   var dow = weekday_map[pre_date_parts.find(part => part.type == 'weekday').value];
   var at_min = Number(pre_date_parts.find(part => part.type == 'minute').value) + 1;
 
@@ -196,7 +373,7 @@ function prep_time_change_info(date, adjust, formatter, weekday_map) {
   if (at_hour == 24 && adjust > 0) {
     const at_date_parts = formatter.formatToParts(date);
     month_idx = Math.floor(at_date_parts.find(part => part.type == 'month').value) - 1;
-    week_idx = Math.floor(Number(at_date_parts.find(part => part.type == 'day').value) / 7);
+    week_idx = Math.floor((Number(at_date_parts.find(part => part.type == 'day').value) - 1) / 7);
     dow = weekday_map[at_date_parts.find(part => part.type == 'weekday').value];
     at_hour = 0;
   }
@@ -243,8 +420,8 @@ function resolve_tz(timezone, utils) {
 
   // Heuristically detect daylight saving
   const solstices = [
-    { time: new Date(Date.UTC(currentYear - 1, 12, 21)), tz: {} },
-    { time: new Date(Date.UTC(currentYear, 6, 21)), tz: {} }
+    { time: new Date(Date.UTC(currentYear - 1, 11, 21)), tz: {} },
+    { time: new Date(Date.UTC(currentYear, 5, 21)), tz: {} }
   ];
 
   var winter = solstices[0];
@@ -258,7 +435,7 @@ function resolve_tz(timezone, utils) {
     return null;
   }
 
-  summer = solstices[1];
+  var summer = solstices[1];
   summer.tz = resolve_tz_info(formatters, summer.time);
   if (!summer.tz) return null;
 
@@ -266,6 +443,9 @@ function resolve_tz(timezone, utils) {
   if (winter.tz.offset[1] > summer.tz.offset[1]) {
     winter = solstices[1];
     summer = solstices[0];
+    summer.time.setUTCFullYear(summer.time.getUTCFullYear() + 1);
+    summer.tz = resolve_tz_info(formatters, summer.time);
+    if (!summer.tz) return null;
   }
 
   var tz_info = {
@@ -293,7 +473,8 @@ function resolve_tz(timezone, utils) {
 
     // Probe switching time
     const start_time = probe_offset_change(winter.time, summer.time, winter.tz.offset[0], formatters.offset);
-    const next_winter_time = new Date(new Date(winter.time).setFullYear(winter.time.getFullYear() + 1));
+    const next_winter_time = new Date(winter.time);
+    next_winter_time.setUTCFullYear(winter.time.getUTCFullYear() + 1);
     const end_time = probe_offset_change(summer.time, next_winter_time, summer.tz.offset[0], formatters.offset);
 
     const switch_time_formatter = new Intl.DateTimeFormat(undefined, {
@@ -338,7 +519,7 @@ function get_tz_string(tz_info) {
       tz_string += '/' + print_time_offset(dst_start.trigger, { no_plus: true, whole_hr: true });
     }
     const dst_end = tz_info.dst_switch[1];
-    const dst_end_weeknum = dst_start.week_idx + 1;
+    const dst_end_weeknum = dst_end.week_idx + 1;
     tz_string += `,M${dst_end.month_idx + 1}.${dst_end_weeknum || 5}.${dst_end.dow}`;
     if (dst_end.trigger != 120) {
       tz_string += '/' + print_time_offset(dst_end.trigger, { no_plus: true, whole_hr: true });
@@ -354,7 +535,7 @@ function parse_time_offset(offset_str) {
   const offset_parts = offset_str.split(':', 2);
   const ofs_hr = Number(offset_parts[0]);
   const ofs_min = offset_parts[1] ? Number(offset_parts[1]) : 0;
-  return ofs_hr * 60 + (ofs_hr < 0 ? -ofs_min : ofs_min);
+  return ofs_hr * 60 + (offset_parts[0].trim().startsWith('-') ? -ofs_min : ofs_min);
 }
 
 function parse_time_change_desc(switch_str) {
@@ -874,6 +1055,7 @@ function storage_system_mgmt_card(card) {
 }
 
 $(function () {
+  $("#identity-setup").click(identity_setup_click);
   $("#time-setup").click(time_setup_click);
   $("#reboot").click(reboot_click);
 
@@ -886,13 +1068,26 @@ $(function () {
     $("#page-content>.card-space>.card").addClass('disabled');
     $("#page-content>.card-space>.card").removeClass('prog-test');
 
-    probe_url_for(URL_BOOT_SERIAL, enable_mgmt_functions, function (text) {
-      notify_prompt(`<p>System management feature unavailable: ${text}`);
-    });
+    probe_url_for(URL_DISCOVER, function (discover) {
+      DISCOVER_INFO = discover;
+      enable_mgmt_functions(discover.boot_serial);
+    }, function () {
+      probe_url_for(URL_BOOT_SERIAL, function (boot_serial) {
+        enable_mgmt_functions(boot_serial);
+        $("#identity-setup").addClass('disabled');
+      }, function (text) {
+        notify_prompt(`<p>System management feature unavailable: ${text}`);
+      });
+    }, { retry: 2 });
   } else {
-    BOOT_SERIAL = "DEADBEEF";
+    DISCOVER_INFO = DEBUG_DISCOVER_INFO;
+    DEFAULT_HOSTNAME = DEBUG_DISCOVER_INFO.identity.hostname;
+    BOOT_SERIAL = DEBUG_DISCOVER_INFO.boot_serial;
     $("#storage-system").removeClass('hidden');
     $("#storage-system").addClass('disabled');
+    init_identity_config_dialog();
+    $("#config\\:identity").data('init', true);
     init_time_config_dialog();
+    $("#config\\:time").data('init', true);
   }
 });

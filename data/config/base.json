@@ -1,6 +1,11 @@
 {
+  "identity": {
+    "hostname": null,
+    "location": null
+  },
   "wifi": {
     "power_saving": true,
+    "enable_11n": true,
     "ap": {
       "ssid_prefix": null,
       "password": null,
