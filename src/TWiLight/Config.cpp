@@ -1,5 +1,7 @@
 #include "Config.hpp"
 
+#include <inttypes.h>
+
 #include "esp_log.h"
 
 #include "cJSON.h"
@@ -289,9 +291,18 @@ esp_err_t _marshal_transition_uniform_color(utils::AutoReleaseRes<cJSON*>& conta
   return ESP_OK;
 }
 
+utils::DataOrError<uint32_t> _decode_duration_ms(const char* str) {
+  ASSIGN_OR_RETURN(size_t val, config::decode_size(str));
+  return static_cast<uint32_t>(val);
+}
+
+std::string _encode_duration_ms(const uint32_t& val) {
+  return config::encode_size(val);
+}
+
 esp_err_t _parse_transition(const cJSON* json, Config::Transition& container, bool strict) {
   PARSE_AND_ASSIGN_FIELD(json, container, duration_ms,
-                         (config::string_decoder<size_t, config::decode_size>), strict);
+                         (config::string_decoder<uint32_t, _decode_duration_ms>), strict);
   PARSE_AND_ASSIGN_FIELD(
       json, container, type,
       (config::string_decoder<Config::Transition::Type, _decode_transition_type>), strict);
@@ -322,7 +333,7 @@ std::string _print_transition(const Config::Transition& transition) {
   std::string result;
   utils::DataBuf PrintBuf(64);
   result.append(_encode_transition_type(transition.type)).append(" | ");
-  result.append(PrintBuf.PrintTo("%dms", transition.duration_ms));
+  result.append(PrintBuf.PrintTo("%" PRIu32 "ms", transition.duration_ms));
   switch (transition.type) {
     case Config::Transition::Type::UNIFORM_COLOR: {
       result.append(
@@ -351,7 +362,7 @@ std::string _print_transition(const Config::Transition& transition) {
 esp_err_t _marshal_transition(utils::AutoReleaseRes<cJSON*>& container,
                               const Config::Transition& base, const Config::Transition& update) {
   DIFF_AND_MARSHAL_FIELD(container, base, update, duration_ms,
-                         (config::string_encoder<size_t, config::encode_size>));
+                         (config::string_encoder<uint32_t, _encode_duration_ms>));
   DIFF_AND_MARSHAL_FIELD(
       container, base, update, type,
       (config::string_encoder<Config::Transition::Type, _encode_transition_type>));

@@ -1,4 +1,7 @@
+#include <inttypes.h>
+
 #include <string>
+#include <vector>
 
 #include "esp_err.h"
 #include "esp_log.h"
@@ -18,11 +21,12 @@ inline constexpr char TAG[] = "Storage:NVS";
 
 #ifndef NDEBUG
 
-#define NVS_ENTRY_NUM_I "> %s::%s (%s) = %d (%x)"
-#define NVS_ENTRY_NUM_U "> %s::%s (%s) = %u (%x)"
-#define NVS_ENTRY_NUM_64 "> %s::%s (%s) = 0x%x%08x"
+#define NVS_ENTRY_NUM_I "> %s::%s (%s) = %" PRId32 " (%" PRIx32 ")"
+#define NVS_ENTRY_NUM_U "> %s::%s (%s) = %" PRIu32 " (%" PRIx32 ")"
+#define NVS_ENTRY_NUM_I64 "> %s::%s (%s) = %" PRId64 " (%" PRIx64 ")"
+#define NVS_ENTRY_NUM_U64 "> %s::%s (%s) = %" PRIu64 " (%" PRIx64 ")"
 #define NVS_ENTRY_STR "> %s::%s (STR) = '%s'"
-#define NVS_ENTRY_BLOB "> %s::%s (BLOB:%d):"
+#define NVS_ENTRY_BLOB "> %s::%s (BLOB:%zu):"
 #define NVS_ENTRY_UNKNOWN "> %s::%s: "
 
 static std::string nvs_ns_;
@@ -44,15 +48,15 @@ esp_err_t _nvs_log_entry(nvs_entry_info_t entry) {
     tpfx##width##_t val;                                                                        \
     ESP_RETURN_ON_ERROR(nvs_get_##ftpfx##width(nvs_handle_, e.key, &val));                      \
     ESP_LOGI(TAG, NVS_ENTRY_NUM_##cpfx, e.namespace_name, e.key, #cpfx #width, (tpfx##32_t)val, \
-             (tpfx##32_t)val);                                                                  \
+             static_cast<uint32_t>(val));                                                       \
   } break;
 
-#define CASE_FETCH_NUM64(e, tpfx, ftpfx, cpfx)                                                  \
-  case NVS_TYPE_##cpfx##64: {                                                                   \
-    tpfx##64_t val;                                                                             \
-    ESP_RETURN_ON_ERROR(nvs_get_##ftpfx##64(nvs_handle_, e.key, &val));                         \
-    ESP_LOGI(TAG, NVS_ENTRY_NUM_64, e.namespace_name, e.key, #cpfx "64", (uint32_t)(val >> 32), \
-             (uint32_t)val);                                                                    \
+#define CASE_FETCH_NUM64(e, tpfx, ftpfx, cpfx)                                        \
+  case NVS_TYPE_##cpfx##64: {                                                         \
+    tpfx##64_t val;                                                                   \
+    ESP_RETURN_ON_ERROR(nvs_get_##ftpfx##64(nvs_handle_, e.key, &val));               \
+    ESP_LOGI(TAG, NVS_ENTRY_NUM_##cpfx##64, e.namespace_name, e.key, #cpfx "64", val, \
+             static_cast<uint64_t>(val));                                             \
   } break;
 
   switch (entry.type) {
@@ -109,8 +113,8 @@ esp_err_t nvs_init(void) {
   nvs_stats_t stats;
   ESP_RETURN_ON_ERROR(nvs_get_stats(NULL, &stats));
   size_t pmr = (stats.free_entries * 10000ULL + stats.total_entries / 2) / stats.total_entries;
-  ESP_LOGD(TAG, "Provisioned %d entries", stats.total_entries);
-  ESP_LOGI(TAG, "Contains %d namespaces and %d entries (%d.%02d%% free)", stats.namespace_count,
+  ESP_LOGD(TAG, "Provisioned %zu entries", stats.total_entries);
+  ESP_LOGI(TAG, "Contains %zu namespaces and %zu entries (%zu.%02zu%% free)", stats.namespace_count,
            stats.used_entries, pmr / 100, pmr % 100);
 #ifndef NDEBUG
   _nvs_log();

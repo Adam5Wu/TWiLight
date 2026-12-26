@@ -1,21 +1,23 @@
 #include "Module.hpp"
 
-#include <string>
-#include <memory>
-#include <vector>
-#include <optional>
-#include <unordered_map>
-#include <functional>
-
 #include <string.h>
 #include <sys/stat.h>
 
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
 #include "esp_err.h"
 #include "esp_log.h"
+#include "tcpip_adapter.h"
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+
 #include "lwip/ip_addr.h"
-#include "tcpip_adapter.h"
 
 #include "cJSON.h"
 
@@ -155,8 +157,7 @@ utils::DataOrError<std::string> _decode_hostname(const char* str) {
 utils::DataOrError<std::string> _decode_location(const char* str) {
   size_t len = strlen(str);
   if (len > IDENTITY_LOCATION_MAX_SIZE) {
-    ESP_LOGD(TAG, "Location length %u exceeds max %u", (unsigned)len,
-             (unsigned)IDENTITY_LOCATION_MAX_SIZE);
+    ESP_LOGD(TAG, "Location length %zu exceeds max %zu", len, IDENTITY_LOCATION_MAX_SIZE);
     return ESP_ERR_INVALID_ARG;
   }
   for (size_t idx = 0; idx < len; ++idx) {
@@ -246,7 +247,7 @@ esp_err_t _parse_httpd(const cJSON* json, AppConfig::HttpServer& container, bool
 esp_err_t _parse(const char* data, AppConfig& container, bool strict) {
   utils::AutoReleaseRes<cJSON*> json(cJSON_ParseWithOpts(data, NULL, strict), cJSON_Delete);
   if (*json == NULL) {
-    ESP_LOGW(TAG, "Failed to parse data (around byte %d)", cJSON_GetErrorPtr() - data);
+    ESP_LOGW(TAG, "Failed to parse data (around byte %td)", cJSON_GetErrorPtr() - data);
     ESP_LOG_BUFFER_HEXDUMP(TAG, cJSON_GetErrorPtr() - 16, 32, ESP_LOG_DEBUG);
     return ESP_FAIL;
   }
@@ -388,7 +389,7 @@ void _log(const AppConfig& container) {
 
 std::string _encode_size(const size_t& value) {
   if (value == 0) return "";
-  return utils::DataBuf(16).PrintTo("%u", value);
+  return utils::DataBuf(16).PrintTo("%zu", value);
 }
 
 std::string _encode_short_size(const uint16_t& value) { return _encode_size(value); }
@@ -538,7 +539,7 @@ esp_err_t _store_config(const std::string& file_path, cJSON* json) {
   }
   size_t diff_len = strlen(*config_str);
 #ifndef NDEBUG
-  ESP_LOGI(TAG, "Config diff (%d bytes):", diff_len);
+  ESP_LOGI(TAG, "Config diff (%zu bytes):", diff_len);
   ESP_LOG_BUFFER_HEXDUMP(TAG, *config_str, diff_len, ESP_LOG_DEBUG);
 #endif
 
@@ -551,7 +552,7 @@ esp_err_t _store_config(const std::string& file_path, cJSON* json) {
       return ESP_FAIL;
     }
   }
-  ESP_LOGI(TAG, "Saved config (%d bytes) to %s", diff_len, file_path.c_str());
+  ESP_LOGI(TAG, "Saved config (%zu bytes) to %s", diff_len, file_path.c_str());
 
   return ESP_OK;
 }

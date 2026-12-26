@@ -1,7 +1,7 @@
 #ifndef ZWAPP_CONFIG
 #define ZWAPP_CONFIG
 
-#include <sdkconfig.h>
+#include "sdkconfig.h"
 
 #define _ZW_APPLIANCE_NAME "TWiLight"
 inline constexpr char ZW_APPLIANCE_NAME[] = _ZW_APPLIANCE_NAME;

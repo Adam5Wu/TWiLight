@@ -1,5 +1,7 @@
 #include "Module.hpp"
 
+#include <inttypes.h>
+
 #include <optional>
 #include <vector>
 #include <deque>
@@ -348,8 +350,8 @@ void _twilight_task(TimerHandle_t) {
         }
 
         LS::IOStats io_stats = LS::DriverStats();
-        ESP_LOGI(TAG, "Observed %d underflows, %d near-misses", io_stats.underflow_actual,
-                 io_stats.underflow_near_miss);
+        ESP_LOGI(TAG, "Observed %" PRIu32 " underflows, %" PRIu32 " near-misses",
+                 io_stats.underflow_actual, io_stats.underflow_near_miss);
 #if ISR_DEVELOPMENT
         ESP_LOGI(TAG, "ISR latency [%d, %d], late wakeup %d times",
                  io_stats.isr_process_latency_low / g_esp_ticks_per_us,
@@ -388,7 +390,7 @@ void _twilight_task_event(int32_t event_id, void*, void*) {
       break;
 
     default:
-      ESP_LOGW(TAG, "Unrecognized event %d", event_id);
+      ESP_LOGW(TAG, "Unrecognized event %" PRId32, event_id);
   }
   return;
 
