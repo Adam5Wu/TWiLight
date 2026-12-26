@@ -2,9 +2,13 @@
 #ifndef APPHTTPD_INTERFACE
 #define APPHTTPD_INTERFACE
 
-#include "cJSON.h"
+#include <stdio.h>
+
+#include <string>
 
 #include "esp_http_server.h"
+
+#include "cJSON.h"
 
 #include "ZWUtils.hpp"
 

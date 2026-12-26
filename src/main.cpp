@@ -1,23 +1,29 @@
+#include <inttypes.h>
 #include <stdio.h>
 
+#ifdef ZW_FOOTPRINT_PROBE
+#include <memory>
+#endif
+
 #include "esp_err.h"
+#include "esp_fast_boot.h"
 #include "esp_log.h"
 #include "esp_spi_flash.h"
 #include "esp_system.h"
-#include "esp_fast_boot.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 
 #include "ZWUtils.hpp"
 #include "ZWAppConfig.h"
+#include "ZWAppUtils.hpp"
 
-#include "AppStorage/Module.hpp"
 #include "AppConfig/Module.hpp"
 #include "AppEventMgr/Module.hpp"
-#include "AppNetwork/Module.hpp"
-#include "AppTime/Module.hpp"
 #include "AppHTTPD/Module.hpp"
+#include "AppNetwork/Module.hpp"
+#include "AppStorage/Module.hpp"
+#include "AppTime/Module.hpp"
 
 #include "TWiLight/Module.hpp"
 
@@ -25,6 +31,13 @@ namespace zw::esp8266::app {
 namespace {
 
 inline constexpr char TAG[] = "Main";
+
+#ifdef ZW_FOOTPRINT_PROBE
+struct FootprintCtorProbe {
+  volatile uint32_t magic;
+  FootprintCtorProbe() : magic(0x5A5AA5A5U) {}
+} ctor_probe_;
+#endif
 
 void _stagger_boot(void) {
 #if defined(CONFIG_RESET_REASON) && (CONFIG_COLD_BOOT_STAGGER_MS > 0)
@@ -61,12 +74,12 @@ void _greeting(void) {
              chip_info.cores > 1 ? "s" : "", CONFIG_ESP8266_DEFAULT_CPU_FREQ_MHZ);
 
     ESP_LOGI(TAG, "Silicon revision: %d", chip_info.revision);
-    ESP_LOGI(TAG, "%s flash: %dKB",
+    ESP_LOGI(TAG, "%s flash: %zuKB",
              (chip_info.features & CHIP_FEATURE_EMB_FLASH) ? "Embedded" : "External",
              spi_flash_get_chip_size() / 1024);
   }
   ESP_LOGI(TAG, "SDK version: %s", esp_get_idf_version());
-  ESP_LOGI(TAG, "Free heap memory: %d", esp_get_free_heap_size());
+  ESP_LOGI(TAG, "Free heap memory: %" PRIu32, esp_get_free_heap_size());
   ESP_LOGI(TAG, "=============================");
 }
 
@@ -125,7 +138,7 @@ esp_err_t main(void) {
 
   ESP_RETURN_ON_ERROR(twilight::init());
 
-  ESP_LOGD(TAG, "** Heap: %d; Stack: %d", esp_get_free_heap_size(),
+  ESP_LOGD(TAG, "** Heap: %" PRIu32 "; Stack: %u", esp_get_free_heap_size(),
            uxTaskGetStackHighWaterMark(NULL));
 
   // Adjust system state per config
@@ -141,8 +154,24 @@ esp_err_t main(void) {
   ESP_RETURN_ON_ERROR(eventmgr::system_event_register_handler(
       ZW_SYSTEM_EVENT_REBOOT, eventmgr::SystemEventHandlerWrapper<TAG, _reboot_event>));
 
-  // Send the bootstrap signal to start the system
-  eventmgr::system_event_post(ZW_SYSTEM_EVENT_NET_REINIT);
+  // All modules have allocated their RTC memory: verify the salted digest, unlock R/W.
+  ESP_RETURN_ON_ERROR(storage::rtcmem_alloc_complete());
+
+  // Send the bootstrap signal to start the system.
+  ESP_RETURN_ON_ERROR(eventmgr::system_event_post(ZW_SYSTEM_EVENT_BOOT_COMPLETE));
+
+#ifdef ZW_FOOTPRINT_PROBE
+  {
+    int ctor_ok = (ctor_probe_.magic == 0x5A5AA5A5U) ? 1 : 0;
+    int shared_ptr_ok = 1;
+#if !defined(__GNUC__) || __GNUC__ >= 12
+    auto sp = std::make_shared<int>(42);
+    shared_ptr_ok = (sp && *sp == 42) ? 1 : 0;
+#endif
+    ESP_LOGI("PROBE", "[CXX_CHECK] global_ctor=%d shared_ptr=%d", ctor_ok, shared_ptr_ok);
+    log_footprint_state("boot");
+  }
+#endif
   return ESP_OK;
 }
 

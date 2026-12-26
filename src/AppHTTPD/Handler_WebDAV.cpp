@@ -1,21 +1,25 @@
 #include "Handler_WebDAV.hpp"
 
-#include <string>
-#include <optional>
-#include <functional>
-#include <initializer_list>
-#include <algorithm>
-#include <utility>
+#include <inttypes.h>
+#include <string.h>
 #include <sys/stat.h>
 
-#include "_gcc_fs/filesystem.h"
+#include <algorithm>
+#include <filesystem>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <utility>
 
 #include "esp_err.h"
-#include "esp_log.h"
-#include "esp_wifi.h"
-#include "esp_spi_flash.h"
-
 #include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_spi_flash.h"
+#include "esp_wifi.h"
+
 #include "http_parser.h"
 
 #include "ZWUtils.hpp"
@@ -91,12 +95,13 @@ esp_err_t _COMMON_FS_HEADERS(const struct stat& st, httpd_req_t* req, utils::Dat
   ESP_RETURN_ON_ERROR(vcache.AllocAndPrep(32, [&](utils::DataBuf& buf) {
     struct tm lt;
     // All HTTP date/time stamps MUST be represented in Greenwich Mean Time (GMT), without exception.
-    strftime((char*)&buf.front(), 32, HTTP_DATE_TMPL, gmtime_r(&st.st_mtime, &lt));
+    strftime((char*)&buf.front(), buf.size(), HTTP_DATE_TMPL, gmtime_r(&st.st_mtime, &lt));
     return httpd_resp_set_hdr(req, DAV_HEADER_LAST_MODIFIED, (char*)&buf.front());
   }));
   ESP_RETURN_ON_ERROR(vcache.AllocAndPrep(20, [&](utils::DataBuf& buf) {
-    return httpd_resp_set_hdr(req, DAV_HEADER_ETAG,
-                              buf.PrintTo("%06lX:%08lX", st.st_size & 0xffffff, st.st_mtime));
+    return httpd_resp_set_hdr(
+        req, DAV_HEADER_ETAG,
+        buf.PrintTo("%06lX:%08" PRIX32, st.st_size & 0xffffffUL, etag_mtime_tag(st.st_mtime)));
   }));
   return ESP_OK;
 }
@@ -105,6 +110,15 @@ esp_err_t _COMMON_FS_HEADERS(const struct stat& st, httpd_req_t* req, utils::Dat
 FS::path _NORMALIZE_PATH(const FS::path& path) {
   FS::path norm_path = path.lexically_normal();
   return norm_path.filename().empty() ? norm_path.parent_path() : norm_path;
+}
+
+inline bool _IS_SAME_OR_DESCENDANT(const FS::path& src, const FS::path& dest) {
+  const std::string& s = src.native();
+  const std::string& d = dest.native();
+  if (d == s) return true;
+  if (s == "/") return !d.empty() && d.front() == URI_PATH_DELIM;
+  return d.size() > s.size() && d[s.size()] == URI_PATH_DELIM &&
+         d.compare(0, s.size(), s) == 0;
 }
 
 const char* _DAV_XML_ERROR(utils::DataBuf& buf, const char* element, const char* href) {
@@ -136,12 +150,12 @@ class PValue {
     return std::find(l.begin(), l.end(), st_) != l.end();
   }
 
-  PValue& operator=(const Type& val) const {
+  PValue& operator=(const Type& val) {
     val_ = val;
     st_ = PVState::PARSED;
     return *this;
   }
-  PValue& operator=(const Type&& val) const {
+  PValue& operator=(Type&& val) {
     val_ = std::move(val);
     st_ = PVState::PARSED;
     return *this;
@@ -293,7 +307,11 @@ esp_err_t DAVHandler::Run(void) {
 
 inline esp_err_t _DAV_RELOC_FILE(const FS::path& src, const FS::path& dest,
                                  const PValue<bool>& overwrite, bool duplicate, httpd_req_t* req) {
-  bool dest_exists = FS::exists(dest);
+  std::error_code ec;
+  bool dest_exists = FS::exists(dest, ec);
+  if (ec) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
   if (dest_exists) {
     if (!overwrite.value_or(true)) {
       return httpd_resp_send_custom_err(req, DAV_STATUS_412_PRECONDITION_FAILED,
@@ -301,14 +319,18 @@ inline esp_err_t _DAV_RELOC_FILE(const FS::path& src, const FS::path& dest,
     }
   } else {
     FS::path dest_parent = dest.parent_path();
-    if (!FS::is_directory(dest_parent)) {
+    FS::file_status parent_st = FS::status(dest_parent, ec);
+    if (!FS::status_known(parent_st)) {
+      return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+    }
+    if (!FS::is_directory(parent_st)) {
       return httpd_resp_send_custom_err(req, DAV_STATUS_409_CONFLICT,
                                         "Destination parent dir DNE");
     }
   }
 
   // Perform file copy or move
-  std::error_code ec;
+  ec.clear();
   if (duplicate) {
     copy_options copt =
         overwrite.value_or(true) ? copy_options::overwrite_existing : copy_options::none;
@@ -337,21 +359,39 @@ inline esp_err_t _DAV_RELOC_DIR(const FS::path& src, const FS::path& dest,
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unsupported depth on dir");
   }
 
-  bool dest_exists = FS::exists(dest);
+  std::error_code ec;
+  FS::file_status dest_st = FS::status(dest, ec);
+  if (!FS::status_known(dest_st)) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  bool dest_exists = FS::exists(dest_st);
   if (dest_exists) {
     if (!overwrite.value_or(true)) {
       return httpd_resp_send_custom_err(req, DAV_STATUS_412_PRECONDITION_FAILED,
                                         "Destination dir exists");
     }
-    if (trans_closure && !FS::is_empty(dest)) {
-      std::error_code ec;
-      if (FS::remove_all(dest, ec), ec.value() != 0) {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+    if (trans_closure) {
+      bool need_remove = !FS::is_directory(dest_st);
+      if (!need_remove) {
+        bool dest_empty = FS::is_empty(dest, ec);
+        if (ec) {
+          return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+        }
+        need_remove = !dest_empty;
+      }
+      if (need_remove) {
+        if (FS::remove_all(dest, ec), ec.value() != 0) {
+          return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+        }
       }
     }
   } else {
     FS::path dest_parent = dest.parent_path();
-    if (!FS::is_directory(dest_parent)) {
+    FS::file_status parent_st = FS::status(dest_parent, ec);
+    if (!FS::status_known(parent_st)) {
+      return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+    }
+    if (!FS::is_directory(parent_st)) {
       return httpd_resp_send_custom_err(req, DAV_STATUS_409_CONFLICT,
                                         "Destination parent dir DNE");
     }
@@ -361,9 +401,10 @@ inline esp_err_t _DAV_RELOC_DIR(const FS::path& src, const FS::path& dest,
     // Just need to create the destination directory
     // This can only happen when duplicate is true.
     if (dest_exists) {
-      return httpd_resp_set_status(req, HTTPD_204);
+      ESP_RETURN_ON_ERROR(httpd_resp_set_status(req, HTTPD_204));
+      return httpd_resp_send(req, NULL, 0);
     }
-    std::error_code ec;
+    ec.clear();
     if (FS::create_directory(dest, ec), ec.value() != 0) {
       return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
     }
@@ -373,9 +414,9 @@ inline esp_err_t _DAV_RELOC_DIR(const FS::path& src, const FS::path& dest,
   }
 
   // Perform dir copy or move
-  std::error_code ec;
+  ec.clear();
   if (duplicate) {
-    FS::copy(src, dest, copy_options::recursive, ec);
+    FS::copy(src, dest, copy_options::recursive | copy_options::overwrite_existing, ec);
   } else {
     FS::rename(src, dest, ec);
   }
@@ -423,11 +464,11 @@ inline esp_err_t _DAV_SEND_FILE(const FS::path& src, httpd_req_t* req, bool cont
   ESP_LOGD(TAG, "Sending %ld bytes...", st.st_size);
   size_t size = st.st_size;
   char buf[1024];
-  while (size_t read_len = fread(buf, 1, sizeof(buf), *file)) {
+  while (size_t read_len = fread(buf, 1, std::size(buf), *file)) {
     ZW_BREAK_ON_ERROR_SIMPLE(httpd_resp_send_chunk(req, buf, read_len));
     size -= read_len;
   }
-  if (size) ESP_LOGW(TAG, "File read short by %d bytes", size);
+  if (size) ESP_LOGW(TAG, "File read short by %zu bytes", size);
   return httpd_resp_send_chunk(req, NULL, 0);
 }
 
@@ -441,11 +482,11 @@ inline constexpr char _DAV_DIR_HTML_RESP_BODY_POSTAMBLE[] = "</pre></body></html
 #define DAV_PRINT_DATE_TMPL "%F %T %Z"
 
 inline const char* _DAV_DIR_ITEM(utils::DataBuf& buf, const char* src, const struct stat& st) {
-  char size_buf[10];
+  char size_buf[12];
   if (S_ISREG(st.st_mode)) {
-    snprintf(size_buf, 10, "%ld", st.st_size);
+    snprintf(size_buf, std::size(size_buf), "%ld", st.st_size);
   } else if (S_ISDIR(st.st_mode)) {
-    strlcpy(size_buf, "(Folder)", 10);
+    strlcpy(size_buf, "(Folder)", std::size(size_buf));
   } else {
     ESP_LOGD(TAG, "Ignoring unsupported data '%s'", src);
     return nullptr;
@@ -453,7 +494,7 @@ inline const char* _DAV_DIR_ITEM(utils::DataBuf& buf, const char* src, const str
 
   char time_buf[25];
   struct tm lt;
-  strftime(time_buf, 25, DAV_PRINT_DATE_TMPL, gmtime_r(&st.st_mtime, &lt));
+  strftime(time_buf, std::size(time_buf), DAV_PRINT_DATE_TMPL, gmtime_r(&st.st_mtime, &lt));
 
   return buf.PrintTo(DAV_DIR_LIST_TMPL, src, src, size_buf, time_buf);
 }
@@ -499,8 +540,8 @@ inline esp_err_t _DAV_SEND_DIR(const FS::path& src, httpd_req_t* req, bool conte
   memset((char*)&fmt_buf.front(), '-', strlen(entry_str) - 1);
   ESP_RETURN_ON_ERROR(httpd_resp_send_chunk(req, entry_str, HTTPD_RESP_USE_STRLEN));
 
-  FS::directory_iterator iter(src);
-  for (; iter; ++iter) {
+  std::error_code ec;
+  for (FS::directory_iterator iter(src, ec), end; !ec && iter != end; iter.increment(ec)) {
     const FS::path& entry = iter->path();
     st = {};
     if (stat(entry.c_str(), &st) != 0) {
@@ -510,6 +551,9 @@ inline esp_err_t _DAV_SEND_DIR(const FS::path& src, httpd_req_t* req, bool conte
     const char* entry_buf = _DAV_DIR_ITEM(fmt_buf, entry.filename().c_str(), st);
     if (entry_buf == nullptr) continue;
     ZW_BREAK_ON_ERROR_SIMPLE(httpd_resp_send_chunk(req, entry_buf, HTTPD_RESP_USE_STRLEN));
+  }
+  if (ec) {
+    ESP_LOGW(TAG, "Directory iteration error on %s: %s", src.c_str(), ec.message().c_str());
   }
   ESP_RETURN_ON_ERROR(httpd_resp_send_chunk(req, _DAV_DIR_HTML_RESP_BODY_POSTAMBLE,
                                             utils::STRLEN(_DAV_DIR_HTML_RESP_BODY_POSTAMBLE)));
@@ -538,12 +582,17 @@ inline esp_err_t _DAV_DELETE_DIR(const FS::path& src, PValue<int8_t> depth, http
 }
 
 inline esp_err_t _DAV_CREATE_DIR(const FS::path& src, httpd_req_t* req) {
+  std::error_code ec;
   FS::path dest_parent = src.parent_path();
-  if (!FS::is_directory(dest_parent)) {
+  FS::file_status parent_st = FS::status(dest_parent, ec);
+  if (!FS::status_known(parent_st)) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  if (!FS::is_directory(parent_st)) {
     return httpd_resp_send_custom_err(req, DAV_STATUS_409_CONFLICT, "Target parent dir DNE");
   }
 
-  std::error_code ec;
+  ec.clear();
   if (FS::create_directory(src, ec), ec.value() != 0) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
   }
@@ -552,8 +601,13 @@ inline esp_err_t _DAV_CREATE_DIR(const FS::path& src, httpd_req_t* req) {
 }
 
 esp_err_t _DAV_RECV_FILE(const FS::path& dest, httpd_req_t* req) {
-  bool dest_exists = FS::exists(dest);
-  if (dest_exists && !FS::is_regular_file(dest)) {
+  std::error_code ec;
+  FS::file_status st = FS::status(dest, ec);
+  if (!FS::status_known(st)) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  bool dest_exists = FS::exists(st);
+  if (dest_exists && !FS::is_regular_file(st)) {
     return httpd_resp_send_custom_err(req, DAV_STATUS_409_CONFLICT, "Target already exists");
   }
   size_t len_to_read = req->content_len;
@@ -566,7 +620,7 @@ esp_err_t _DAV_RECV_FILE(const FS::path& dest, httpd_req_t* req) {
     }
     char buf[1024];
     while (len_to_read) {
-      int read_len = std::min(len_to_read, (size_t)sizeof(buf));
+      int read_len = std::min(len_to_read, std::size(buf));
       ZW_BREAK_ON_ERROR((read_len = httpd_req_recv(req, buf, read_len)) > 0 ? ESP_OK : ESP_FAIL, {},
                         ESP_LOGW(TAG, "Content receive error: %d", read_len));
       ZW_BREAK_ON_ERROR(fwrite(buf, 1, read_len, *file) == read_len ? ESP_OK : ESP_FAIL, {},
@@ -575,7 +629,7 @@ esp_err_t _DAV_RECV_FILE(const FS::path& dest, httpd_req_t* req) {
     }
   }
   if (len_to_read) {
-    ESP_LOGW(TAG, "Receive short by %d bytes", len_to_read);
+    ESP_LOGW(TAG, "Receive short by %zu bytes", len_to_read);
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Not all data received");
   }
   if (dest_exists) {
@@ -606,10 +660,10 @@ inline const char* _DAV_ITEM_PROP(utils::DataBuf& buf, const char* src, const st
 
   char time_buf[32];
   struct tm lt;
-  strftime(time_buf, 32, HTTP_DATE_TMPL, gmtime_r(&st.st_mtime, &lt));
+  strftime(time_buf, std::size(time_buf), HTTP_DATE_TMPL, gmtime_r(&st.st_mtime, &lt));
 
   utils::DataBuf etag_buf(16);
-  etag_buf.PrintTo("%06lX:%08lX", st.st_size & 0xffffff, st.st_mtime);
+  etag_buf.PrintTo("%06lX:%08" PRIX32, st.st_size & 0xffffffUL, etag_mtime_tag(st.st_mtime));
 
   if (S_ISREG(st.st_mode)) {
     return buf.PrintTo(_DAV_XML_RESP_FILE_PROP_TMPL, (char*)href_buf.data(), HTTP_MIME_BINARY,
@@ -643,8 +697,8 @@ esp_err_t _DAV_PROPFIND(const FS::path& src, uint8_t depth, httpd_req_t* req) {
 
     if (depth == 0 || !S_ISDIR(st.st_mode)) break;
 
-    FS::directory_iterator iter(src);
-    for (; iter; ++iter) {
+    std::error_code ec;
+    for (FS::directory_iterator iter(src, ec), end; !ec && iter != end; iter.increment(ec)) {
       const FS::path& entry = iter->path();
       st = {};
       if (stat(entry.c_str(), &st) != 0) {
@@ -654,6 +708,9 @@ esp_err_t _DAV_PROPFIND(const FS::path& src, uint8_t depth, httpd_req_t* req) {
       const char* entry_buf = _DAV_ITEM_PROP(buf, entry.c_str(), st);
       if (entry_buf == nullptr) continue;
       ZW_BREAK_ON_ERROR_SIMPLE(httpd_resp_send_chunk(req, entry_buf, HTTPD_RESP_USE_STRLEN));
+    }
+    if (ec) {
+      ESP_LOGW(TAG, "Directory iteration error on %s: %s", src.c_str(), ec.message().c_str());
     }
   } while (0);
 
@@ -690,7 +747,12 @@ PValue<FS::path> DAVHandler::_GetHeaderDestination(void) {
 }
 
 esp_err_t DAVHandler::_M_RELOC(bool duplicate) {
-  if (!FS::exists(fs_path_)) {
+  std::error_code ec;
+  FS::file_status st = FS::status(fs_path_, ec);
+  if (!FS::status_known(st)) {
+    return httpd_resp_send_err(req_, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  if (!FS::exists(st)) {
     return httpd_resp_send_err(req_, HTTPD_404_NOT_FOUND, "Source does not exist");
   }
   auto overwrite = _GetHeaderOverwrite();
@@ -706,54 +768,70 @@ esp_err_t DAVHandler::_M_RELOC(bool duplicate) {
   if (fs_dest_path.state() == PVState::INVALID) {
     return httpd_resp_send_err(req_, HTTPD_400_BAD_REQUEST, "Invalid destination header");
   }
-  if (*fs_dest_path == fs_path_) {
-    return httpd_resp_send_err(req_, HTTPD_400_BAD_REQUEST, "Destination same as source");
+  if (_IS_SAME_OR_DESCENDANT(fs_path_, *fs_dest_path)) {
+    return httpd_resp_send_err(req_, HTTPD_403_FORBIDDEN,
+                               "Destination same as or inside source");
   }
 
-  if (FS::is_regular_file(fs_path_)) {
+  if (FS::is_regular_file(st)) {
     if (depth.value_or(0) != 0) {
       return httpd_resp_send_err(req_, HTTPD_400_BAD_REQUEST, "Unsupported depth on file");
     }
     return _DAV_RELOC_FILE(fs_path_, *fs_dest_path, overwrite, duplicate, req_);
-  } else if (FS::is_directory(fs_path_)) {
+  } else if (FS::is_directory(st)) {
     return _DAV_RELOC_DIR(fs_path_, *fs_dest_path, overwrite, depth, duplicate, req_);
   }
   return httpd_resp_send_err(req_, HTTPD_501_METHOD_NOT_IMPLEMENTED, "Unsupported source");
 }
 
 esp_err_t DAVHandler::_DELETE(void) {
-  if (!FS::exists(fs_path_)) {
+  std::error_code ec;
+  FS::file_status st = FS::status(fs_path_, ec);
+  if (!FS::status_known(st)) {
+    return httpd_resp_send_err(req_, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  if (!FS::exists(st)) {
     return httpd_resp_send_err(req_, HTTPD_404_NOT_FOUND, "Source does not exist");
   }
   auto depth = _GetHeaderDepth();
   if (depth.state() == PVState::INVALID) {
     return httpd_resp_send_err(req_, HTTPD_400_BAD_REQUEST, "Invalid depth header");
   }
-  if (FS::is_regular_file(fs_path_)) {
+  if (FS::is_regular_file(st)) {
     if (depth.value_or(0) != 0) {
       return httpd_resp_send_err(req_, HTTPD_400_BAD_REQUEST, "Unsupported delete depth on file");
     }
     return _DAV_DELETE_FILE(fs_path_, req_);
   }
-  if (FS::is_directory(fs_path_)) {
+  if (FS::is_directory(st)) {
     return _DAV_DELETE_DIR(fs_path_, depth, req_);
   }
   return httpd_resp_send_err(req_, HTTPD_501_METHOD_NOT_IMPLEMENTED, "Unsupported source");
 }
 
 esp_err_t DAVHandler::_M_SEND(bool content) {
-  if (!FS::exists(fs_path_)) {
+  std::error_code ec;
+  FS::file_status st = FS::status(fs_path_, ec);
+  if (!FS::status_known(st)) {
+    return httpd_resp_send_err(req_, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  if (!FS::exists(st)) {
     return httpd_resp_send_err(req_, HTTPD_404_NOT_FOUND, "Source does not exist");
   }
-  if (FS::is_regular_file(fs_path_))
+  if (FS::is_regular_file(st))
     return _DAV_SEND_FILE(fs_path_, req_, content);
-  else if (FS::is_directory(fs_path_))
+  else if (FS::is_directory(st))
     return _DAV_SEND_DIR(fs_path_, req_, content);
   return httpd_resp_send_err(req_, HTTPD_501_METHOD_NOT_IMPLEMENTED, "Unsupported source");
 }
 
 esp_err_t DAVHandler::_MKCOL(void) {
-  if (FS::exists(fs_path_)) {
+  std::error_code ec;
+  bool target_exists = FS::exists(fs_path_, ec);
+  if (ec) {
+    return httpd_resp_send_err(req_, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  if (target_exists) {
     return httpd_resp_send_custom_err(req_, DAV_STATUS_409_CONFLICT, "Target already exists");
   }
   if (req_->content_len != 0) {
@@ -778,7 +856,12 @@ esp_err_t DAVHandler::_OPTIONS(void) {
 }
 
 esp_err_t DAVHandler::_PROPFIND(void) {
-  if (!FS::exists(fs_path_)) {
+  std::error_code ec;
+  bool src_exists = FS::exists(fs_path_, ec);
+  if (ec) {
+    return httpd_resp_send_err(req_, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  if (!src_exists) {
     return httpd_resp_send_err(req_, HTTPD_404_NOT_FOUND, "Source does not exist");
   }
   auto depth = _GetHeaderDepth();
@@ -798,7 +881,12 @@ esp_err_t DAVHandler::_PROPFIND(void) {
 }
 
 esp_err_t DAVHandler::_PROPPATCH(void) {
-  if (!FS::exists(fs_path_)) {
+  std::error_code ec;
+  bool src_exists = FS::exists(fs_path_, ec);
+  if (ec) {
+    return httpd_resp_send_err(req_, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
+  if (!src_exists) {
     return httpd_resp_send_err(req_, HTTPD_404_NOT_FOUND, "Source does not exist");
   }
   // The only meaningful attribute to support is `getlastmodified`
@@ -813,7 +901,11 @@ esp_err_t DAVHandler::_PROPPATCH(void) {
 
 esp_err_t DAVHandler::_PUT(void) {
 #ifdef __ESP_FS_HAS_VFSSTAT
-  auto space_info = FS::space(fs_path_);
+  std::error_code ec;
+  auto space_info = FS::space(fs_path_, ec);
+  if (ec) {
+    return httpd_resp_send_err(req_, HTTPD_500_INTERNAL_SERVER_ERROR, ec.message().c_str());
+  }
   if (space_info.available < req_->content_len + SPI_FLASH_SEC_SIZE) {
     return httpd_resp_send_custom_err(req_, DAV_STATUS_409_CONFLICT, "Insufficient space");
   }
@@ -824,7 +916,7 @@ esp_err_t DAVHandler::_PUT(void) {
 esp_err_t _handler_webdav(httpd_req_t* req) {
   auto handler = DAVHandler::Create(req);
   if (handler) handler->Run();
-  ESP_LOGD(TAG, "+> Heap: %d; Stack: %d", esp_get_free_heap_size(),
+  ESP_LOGD(TAG, "+> Heap: %" PRIu32 "; Stack: %u", esp_get_free_heap_size(),
            uxTaskGetStackHighWaterMark(NULL));
   return ESP_OK;
 }

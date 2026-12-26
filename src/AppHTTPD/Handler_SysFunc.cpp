@@ -1,19 +1,23 @@
 #include "Handler_SysFunc.hpp"
 
+#include <inttypes.h>
+
+#include <iterator>
 #include <string>
 #include <vector>
 
-#include "cJSON.h"
-
 #include "esp_err.h"
+#include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
-#include "esp_system.h"
 #include "esp_spi_flash.h"
-#include "esp_http_server.h"
+#include "esp_system.h"
+
+#include "cJSON.h"
 
 #include "ZWUtils.hpp"
 #include "ZWAppConfig.h"
+#include "ZWAppUtils.hpp"
 
 #include "AppConfig/Interface.hpp"
 #include "AppEventMgr/Interface.hpp"
@@ -203,7 +207,7 @@ inline constexpr char HTTP_MIME_BINARY[] = "application/octet-stream";
 inline constexpr char HTTP_HEADER_CONTENT_LENGTH[] = "Content-Length";
 inline constexpr char HTTP_HEADER_CONTENT_DISPOSITION[] = "Content-Disposition";
 inline constexpr char HTTP_HEADER_CONTENT_DISPOSITION_VALUE_TMPL[] =
-    "attachment; filename=\"" _ZW_APPLIANCE_NAME "_%d.littlefs\"";
+    "attachment; filename=\"" _ZW_APPLIANCE_NAME "_%" PRId64 ".littlefs\"";
 
 inline constexpr char HTTPD_409[] = "409 Conflict";
 
@@ -234,8 +238,8 @@ esp_err_t _storage_dump(httpd_req_t* req, const std::string& type) {
     return ESP_OK;
   }
 
-  char size_buf[10];
-  snprintf(size_buf, 10, "%d", accessor->sectors() * SPI_FLASH_SEC_SIZE);
+  char size_buf[12];
+  snprintf(size_buf, std::size(size_buf), "%zu", accessor->sectors() * SPI_FLASH_SEC_SIZE);
   ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, HTTP_HEADER_CONTENT_LENGTH, size_buf));
   ESP_RETURN_ON_ERROR(httpd_resp_set_type(req, HTTP_MIME_BINARY));
 
@@ -244,7 +248,8 @@ esp_err_t _storage_dump(httpd_req_t* req, const std::string& type) {
   utils::DataBuf filename;
   ESP_RETURN_ON_ERROR(
       httpd_resp_set_hdr(req, HTTP_HEADER_CONTENT_DISPOSITION,
-                         filename.PrintTo(HTTP_HEADER_CONTENT_DISPOSITION_VALUE_TMPL, tv.tv_sec)));
+                         filename.PrintTo(HTTP_HEADER_CONTENT_DISPOSITION_VALUE_TMPL,
+                                          static_cast<int64_t>(tv.tv_sec))));
 
   utils::DataBuf data(SPI_FLASH_SEC_SIZE);
   for (size_t idx = 0; idx < accessor->sectors(); idx++) {
@@ -284,7 +289,7 @@ esp_err_t _storage_restore(httpd_req_t* req, const std::string& type) {
       int recv_len =
           httpd_req_recv(req, (char*)&ota_data.front() + read_pos, SPI_FLASH_SEC_SIZE - read_pos);
       if (recv_len <= 0) {
-        ESP_LOGW(TAG, "Data partition read short by %d (+%d sectors)",
+        ESP_LOGW(TAG, "Data partition read short by %d (+%zu sectors)",
                  SPI_FLASH_SEC_SIZE - read_pos, accessor->sectors() - idx - 1);
         return ESP_FAIL;
       }
@@ -381,8 +386,47 @@ bool sysfunc_storage(const char* feature, httpd_req_t* req) {
   return false;
 }
 
+#ifdef ZW_FOOTPRINT_PROBE
+inline constexpr char FEATURE_HEAP[] = "/heap";
+
+bool sysfunc_heap(const char* feature, httpd_req_t* req) {
+  if (strncmp(feature, FEATURE_HEAP, utils::STRLEN(FEATURE_HEAP)) != 0) return false;
+  if (req->method != HTTP_GET) return false;
+
+  const char* query_frag = feature + utils::STRLEN(FEATURE_HEAP);
+  std::string state = "sta_http";
+  if (*query_frag == '?') {
+    if (auto s = query_parse_param(query_frag, "state", 32)) {
+      state = *s;
+    }
+  }
+  uint32_t free_heap = esp_get_free_heap_size();
+  uint32_t min_free = esp_get_minimum_free_heap_size();
+  size_t free_32bit = heap_caps_get_free_size(MALLOC_CAP_32BIT);
+  // DRAM-only (8-bit / DMA capable) region, excluding the IRAM heap.
+  size_t free_8bit = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+  size_t min_free_8bit = heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT);
+  ESP_LOGI("PROBE",
+           "[FOOTPRINT] state=%s free=%" PRIu32 " min_free=%" PRIu32
+           " free_32bit=%zu free_8bit=%zu min_free_8bit=%zu",
+           state.c_str(), free_heap, min_free, free_32bit, free_8bit, min_free_8bit);
+
+  char resp[224];
+  snprintf(resp, std::size(resp),
+           "{\"state\":\"%s\",\"free_heap\":%" PRIu32 ",\"min_free_heap\":%" PRIu32
+           ",\"free_32bit\":%zu,\"free_8bit\":%zu,\"min_free_8bit\":%zu}",
+           state.c_str(), free_heap, min_free, free_32bit, free_8bit, min_free_8bit);
+  httpd_resp_set_type(req, HTTPD_TYPE_JSON);
+  httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+  return true;
+}
+#endif
+
 const std::vector<SysFuncHandler> subfunc_ = {
     sysfunc_boot_serial, sysfunc_discover, sysfunc_reboot, sysfunc_storage, sysfunc_config,
+#ifdef ZW_FOOTPRINT_PROBE
+    sysfunc_heap,
+#endif
 #ifdef ZW_APPLIANCE_COMPONENT_WEB_NET_PROVISION
     sysfunc_provision,
 #endif

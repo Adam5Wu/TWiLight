@@ -1,18 +1,18 @@
 #include "Handler_SysFunc_OTA.hpp"
 
 #include <stdlib.h>
+
 #include <string>
 #include <vector>
 
 #include "esp_err.h"
+#include "esp_http_server.h"
+#include "esp_image_format.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_spi_flash.h"
 
 #include "lwip/sockets.h"
-
-#include "esp_http_server.h"
-#include "esp_image_format.h"
-#include "esp_ota_ops.h"
 
 #include "ZWUtils.hpp"
 #include "ZWAppConfig.h"
@@ -140,7 +140,7 @@ esp_err_t _ota_data(httpd_req_t* req) {
       if (esp_ota_write(ota_handle, &ota_data.front(), recv_len) == ESP_OK) continue;
     }
     if (ota_data_len > 0) {
-      ESP_LOGW(TAG, "Post receive short by %d", ota_data_len);
+      ESP_LOGW(TAG, "Post receive short by %zu", ota_data_len);
     }
   }
 

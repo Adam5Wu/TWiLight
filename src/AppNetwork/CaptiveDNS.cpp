@@ -4,22 +4,22 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
-#include "esp_system.h"
 #include "esp_netif.h"
-
-#include "lwip/sockets.h"
-#include "lwip/err.h"
+#include "esp_system.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "Interface_Private.hpp"
+#include "lwip/err.h"
+#include "lwip/sockets.h"
+
+#include "ZWUtils.hpp"
+#include "ZWAppConfig.h"
 
 #include "AppConfig/Interface.hpp"
 #include "AppEventMgr/Interface.hpp"
 
-#include "ZWUtils.hpp"
-#include "ZWAppConfig.h"
+#include "Interface_Private.hpp"
 
 #ifdef ZW_APPLIANCE_COMPONENT_NET_CAPTIVE_DNS
 
@@ -84,7 +84,7 @@ ip_addr_t ap_ipaddr_;
 esp_err_t _handle_request(const struct sockaddr_in &src_addr, socklen_t src_len,
                           const utils::DataBuf &req, ssize_t req_len, int sock_fd) {
   if (req_len < sizeof(DNSHeader)) {
-    ESP_LOGD(TAG, "Request too small (%d)", req_len);
+    ESP_LOGD(TAG, "Request too small (%zd)", req_len);
     // Data may not even be valid, don't handle
     return ESP_OK;
   }

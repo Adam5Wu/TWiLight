@@ -1,13 +1,17 @@
+#include <stdio.h>
+
+#include <iterator>
 #include <string>
+
+#include "esp_err.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
 
 #include "cJSON.h"
 
-#include "esp_log.h"
-#include "esp_err.h"
-#include "esp_http_server.h"
-
 #include "ZWUtils.hpp"
-#include "ZWAppConfig.h"
+
+#include "Interface.hpp"
 
 namespace zw::esp8266::app::httpd {
 
@@ -44,11 +48,11 @@ inline constexpr char HTTP_HEADER_CONTENT_LENGTH[] = "Content-Length";
 
 esp_err_t send_file(httpd_req_t* req, FILE* f, size_t size) {
   char size_buf[12];
-  snprintf(size_buf, sizeof(size_buf), "%zu", size);
+  snprintf(size_buf, std::size(size_buf), "%zu", size);
   ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, HTTP_HEADER_CONTENT_LENGTH, size_buf));
 
   char buf[1024];
-  while (size_t read_len = fread(buf, 1, sizeof(buf), f)) {
+  while (size_t read_len = fread(buf, 1, std::size(buf), f)) {
     ESP_RETURN_ON_ERROR(httpd_resp_send_chunk(req, buf, read_len));
     size -= read_len;
   }

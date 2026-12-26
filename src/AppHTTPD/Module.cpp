@@ -1,9 +1,12 @@
 #include "Module.hpp"
 
-#include <string>
+#include <inttypes.h>
 #include <sys/stat.h>
 
+#include <string>
+
 #include "esp_err.h"
+#include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
 
@@ -11,11 +14,12 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 
-#include "esp_http_server.h"
-
 #include "ZWUtils.hpp"
 #include "ZWAppConfig.h"
 #include "ZWAppUtils.hpp"
+
+#include "AppConfig/Interface.hpp"
+#include "AppEventMgr/Interface.hpp"
 
 #include "Interface.hpp"
 #include "Interface_Private.hpp"
@@ -28,9 +32,6 @@
 #ifdef ZW_APPLIANCE_COMPONENT_WEB_SYSFUNC
 #include "Handler_SysFunc.hpp"
 #endif
-
-#include "AppConfig/Interface.hpp"
-#include "AppEventMgr/Interface.hpp"
 
 #define HTTP_SERV_MAX_SOCKETS 20
 #define HTTP_SERV_KEEP_ALIVE true
@@ -159,7 +160,7 @@ void _httpd_task_event(int32_t event_id, void*, void*) {
       }
       break;
     default:
-      ESP_LOGW(TAG, "Unrecognized event %d", event_id);
+      ESP_LOGW(TAG, "Unrecognized event %" PRId32, event_id);
   }
 }
 
